@@ -283,11 +283,11 @@ var Track=(function(){
     if(!CalAuth.student()){cur=null;return;}
     cur={id:uuid(),mode:mode,t0:Date.now(),last:Date.now(),total:0,correct:0,ovr:null,meta:meta||null};
   }
-  function q(skill,item,ok,given){
+  function q(skill,item,ok,given,modeOv){
     var s=CalAuth.student();
     if(!cur||!s)return;
     cur.total++;if(ok)cur.correct++;cur.last=Date.now();
-    fire('cal_answers',{student_id:String(s.id),session_id:cur.id,mode:cur.mode,skill:skill,item:item==null?null:String(item),correct:!!ok,given:given==null?null:String(given)},'insert');
+    fire('cal_answers',{student_id:String(s.id),session_id:cur.id,mode:modeOv||cur.mode,skill:skill,item:item==null?null:String(item),correct:!!ok,given:given==null?null:String(given)},'insert');
     fire('cal_sessions',sessionRow(false,null),'upsert');
   }
   function totals(total,correct){if(cur)cur.ovr={total:total,correct:correct};}
@@ -736,6 +736,7 @@ async function weakWords(){
   var m={};
   aa.forEach(function(a){
     if(!a.item||!a.skill)return;
+    if(a.mode==='weak-mc'&&a.correct)return;   /* にがてゲームの4択の せいかいは「もう だいじょうぶ」には かぞえない（かいて できたら かぞえる） */
     var k=a.skill+'|'+a.item;
     var o=m[k]||(m[k]={skill:a.skill,item:a.item,res:[],wrong:{}});
     o.res.push(a.correct?1:0);
@@ -1967,7 +1968,7 @@ function weakIntro(R){
   }
   var card=h('div',{c:'cardg'},[
     h('div',{c:'mid',t:(st?st.name+L(' さんの ','\'s '):'')+L('にがてな ことば','tricky words')+'　'+words.length+L(' こ',' words')}),
-    h('div',{c:'small',s:'margin-top:6px;',t:L('まえに まちがえた ことばだけ あつめたよ。まちがえても すぐ また でてくるから、ぜんぶ クリアを めざそう！','Only the words you missed before. A missed word comes back soon, so you can clear them all!')})
+    h('div',{c:'small',s:'margin-top:6px;',t:L('まえに まちがえた ことばだけ あつめたよ。さいしょは えらんで こたえる。できたら つぎは ひらがなで かいて こたえるよ。かけたら クリア！','Only the words you missed before. First choose the answer. When you get it, next you type it in hiragana. Type it right to clear it!')})
   ]);
   app.appendChild(card);
   var chips=h('div',{s:'display:flex;flex-wrap:wrap;gap:6px;justify-content:center;margin-bottom:14px;'});
@@ -1975,51 +1976,113 @@ function weakIntro(R){
   app.appendChild(chips);
   app.appendChild(h('button',{c:'btn',t:L('スタート！','Start!'),on:{click:function(){weakGame(words);}}}));
 }
+/* かいて こたえる もんだい（4択で できた ことばだけ） */
+function toHira(s){return String(s||'').normalize('NFKC').replace(/[\s　、。・,.!?！？]/g,'').replace(/[ァ-ヶ]/g,function(c){return String.fromCharCode(c.charCodeAt(0)-0x60);}).toLowerCase();}
+function weakType(w){
+  var sk=w.skill,item=w.item,n;
+  var hint=L('ひらがなで かいてね','Type it in hiragana');
+  if(sk==='day'){n=DAYS_JA.indexOf(item)+1;if(!n)return null;return {big:n+'日',sub:L('なんにち？ ','How do you read this date? ')+hint,ans:[item],explain:n+'日 ＝ '+item,sp:item};}
+  if(sk==='month'){n=MON_JA.indexOf(item)+1;if(!n)return null;return {big:n+'月',sub:L('なんがつ？ ','How do you read this month? ')+hint,ans:[item],explain:n+'月 ＝ '+item,sp:item};}
+  if(sk==='weekday'){n=WD_JA.indexOf(item);if(n<0)return null;return {big:S.kanji?WD_K[n]+'曜日':WD_EN_FULL[n],sub:L('なんようび？ ','How do you read this day? ')+hint,ans:[item],explain:WD_K[n]+'曜日 ＝ '+item+'（'+WD_EN_FULL[n]+'）',sp:item};}
+  if(sk==='date-calc'){
+    var dw=TW.day.filter(function(x){return x.ja===item;})[0];
+    if(dw){
+      var Dt=new Date(2026+ri(0,1),ri(0,11),ri(1,28)),a=addDays(Dt,dw.off);
+      var dr=DAYS_JA[a.getDate()-1],mr=MON_JA[a.getMonth()];
+      return {ctx:L('きょうは ','Today is ')+fullNum(Dt)+'（'+WD_K[Dt.getDay()]+'）',big:twDisplay(dw),sub:L('は なんにち？ ','— what date? ')+hint,ans:[dr,mr+dr],explain:item+' ＝ '+fullNum(a)+'（'+fullRead(a)+'）',sp:fullRead(a)};
+    }
+  }
+  var tw=ALL.filter(function(x){return x.ja===item;})[0];
+  if(!tw)return null;
+  return {big:tw.en,sub:L('にほんごで なんと いう？ ','How do you say it in Japanese? ')+hint,ans:[tw.ja].concat(tw.kj?[tw.kj]:[]),explain:tw.en+' ＝ '+tw.ja,sp:tw.ja};
+}
 function weakGame(words){
-  var queue=shuffle(words).map(function(w){return {w:w,tries:0,v:ri(0,1)};});
-  var total=queue.length,cleared=0,firstOk=0,hard=[];
+  /* stage 0＝えらぶ（4択）　stage 1＝かく。えらんで せいかい → かく へ。かいて せいかい → クリア */
+  var queue=shuffle(words).map(function(w){return {w:w,stage:weakType(w)?0:0,tries:0,typeTries:0,v:ri(0,1)};});
+  var total=queue.length,cleared=0,typeFirst=0,mcOk=0,hard=[],MAXT=6;
   Track.begin('weak',{words:total});
+  function back(e,pos){queue.splice(Math.min(queue.length,pos),0,e);}
   function end(){
     var all=hard.length===0;
-    var stars=starsFor(firstOk/total);if(all&&stars<1)stars=1;
-    var lines=[L('いっぱつで クリア：','Right the first time: ')+firstOk+' / '+total];
-    lines.push(all?L('ぜんぶ クリア！ すごい！','You cleared them all!'):L('まだ むずかしい：','Still tricky: ')+hard.map(weakLabel).join('、'));
+    var stars=starsFor(typeFirst/total);if(all&&stars<1)stars=1;
+    var lines=[L('かいて いっぱつで せいかい：','Typed right the first time: ')+typeFirst+' / '+total];
+    lines.push(all?L('ぜんぶ かけるように なったよ！','You can write them all now!'):L('まだ むずかしい：','Still tricky: ')+hard.map(weakLabel).join('、'));
     result('weak',stars,all?L('ぜんぶ クリア！','All cleared!'):L('おしかった！','Almost!'),lines,modeWeak);
   }
-  function next(){
-    if(!queue.length)return end();
-    var e=queue.shift();
-    var q=weakQ(e.w,e.v)||weakQ(e.w,0);
+  function header(e){
     screen();
     app.appendChild(topbar('💪 '+L('にがてゲーム','Tricky Words'),modeWeak));
     app.appendChild(h('div',{c:'head'},[
       h('span',{t:L('クリア ','Cleared ')+cleared+' / '+total}),
-      h('span',{t:'⭐ '+firstOk})
+      h('span',{s:'padding:3px 12px;border-radius:50px;background:'+(e.stage?'#FFFDE7;border:2px solid #FFE082;color:#F57F17;':'#F1F8E9;border:2px solid #AED581;'),t:e.stage?L('✏️ かいて こたえる','✏️ Type it'):L('👆 えらんで こたえる','👆 Choose')})
     ]));
     app.appendChild(h('div',{c:'bar'},[h('i',{s:'width:'+Math.round(cleared/total*100)+'%;'})]));
+  }
+  function qcard(q){
     var kids=[];
     if(q.ctx)kids.push(h('div',{c:'mid',s:'margin-bottom:6px;',t:q.ctx}));
     kids.push(h('div',{c:'big',t:q.big}));
     kids.push(h('div',{c:'small',s:'margin-top:6px;',t:q.sub}));
     app.appendChild(h('div',{c:'cardg'},kids));
+  }
+  function next(){
+    if(!queue.length)return end();
+    var e=queue.shift();
+    if(e.stage===1)return typeQ(e);
+    var q=weakQ(e.w,e.v)||weakQ(e.w,0);
+    header(e);qcard(q);
     var fbArea=h('div'),after=h('div');
     app.appendChild(choices(q.opts,function(ok,o){
-      Track.q(e.w.skill,e.w.item,ok,o?o.t:'');
+      Track.q(e.w.skill,e.w.item,ok,o?o.t:'',ok?'weak-mc':null);
       e.tries++;
       var msg;
       if(ok){
-        cleared++;if(e.tries===1)firstOk++;
-        msg=(e.tries>1?'🎉 '+L('できた！ ','You got it! '):L('せいかい！ ','Correct! '))+q.explain;
-      }else{
-        if(e.tries<3){e.v=1-e.v;queue.splice(Math.min(queue.length,2),0,e);msg=L('ざんねん… ','Oops… ')+q.explain+'　'+L('（すぐ また でるよ）','(it will come back soon)');}
-        else{hard.push(e.w);msg=L('ざんねん… ','Oops… ')+q.explain;}
-      }
+        mcOk++;e.stage=1;back(e,2);
+        msg=L('せいかい！ ','Correct! ')+q.explain+'　'+L('（つぎは かいて こたえるよ ✏️）','(Next time, type it ✏️)');
+      }else if(e.tries<MAXT){
+        e.v=1-e.v;back(e,2);
+        msg=L('ざんねん… ','Oops… ')+q.explain+'　'+L('（すぐ また でるよ）','(it will come back soon)');
+      }else{hard.push(e.w);msg=L('ざんねん… ','Oops… ')+q.explain;}
       fbArea.appendChild(fb(ok,msg,q.sp));
       speak(q.sp);
       after.appendChild(nextBtn(!queue.length?L('けっかを みる','See result'):L('つぎへ ▶','Next ▶'),next));
     }));
-    app.appendChild(fbArea);
-    app.appendChild(after);
+    app.appendChild(fbArea);app.appendChild(after);
+  }
+  function typeQ(e){
+    var q=weakType(e.w);
+    if(!q){cleared++;return next();}
+    header(e);qcard(q);
+    var inp=h('input',{s:'width:100%;font-size:22px;font-weight:700;padding:14px 18px;border-radius:50px;border:2px solid #AED581;background:#fff;color:#33691E;outline:none;font-family:inherit;text-align:center;margin-bottom:6px;'});
+    inp.type='text';inp.placeholder=L('ひらがなで かいてね','Type in hiragana');inp.setAttribute('autocomplete','off');inp.setAttribute('autocapitalize','off');inp.setAttribute('spellcheck','false');
+    var fbArea=h('div'),after=h('div'),done=false;
+    var okBtn=h('button',{c:'btn green',t:L('こたえる','Answer')});
+    var skip=h('button',{c:'btn ghost',t:L('わからない','I don\'t know')});
+    function finish(given){
+      if(done)return;done=true;
+      var ok=given!==null&&q.ans.some(function(a){return toHira(a)===toHira(given);});
+      Track.q(e.w.skill,e.w.item,ok,given===null?'(わからない)':given);
+      e.typeTries++;e.tries++;
+      inp.disabled=true;okBtn.remove();skip.remove();
+      var msg;
+      if(ok){
+        cleared++;if(e.typeTries===1)typeFirst++;
+        msg='🎉 '+L('かけたね！ ','You wrote it! ')+q.explain;
+      }else if(e.tries<MAXT){
+        e.stage=0;e.v=ri(0,1);back(e,2);   /* かけなかったら、もういちど えらぶ もんだいから */
+        msg=L('ざんねん… こたえは ','Oops… the answer is ')+q.explain+'　'+L('（もういちど えらぶ もんだいから やってみよう）','(back to choosing, then try typing again)');
+      }else{hard.push(e.w);msg=L('ざんねん… こたえは ','Oops… the answer is ')+q.explain;}
+      fbArea.appendChild(fb(ok,msg,q.sp));
+      speak(q.sp);
+      var nb=nextBtn(!queue.length?L('けっかを みる','See result'):L('つぎへ ▶','Next ▶'),next);
+      after.appendChild(nb);setTimeout(function(){try{nb.focus();}catch(x){}},50);
+    }
+    okBtn.addEventListener('click',function(){if(inp.value.trim())finish(inp.value.trim());});
+    skip.addEventListener('click',function(){finish(null);});
+    inp.addEventListener('keydown',function(ev){if(ev.key==='Enter'){if(ev.isComposing||ev.keyCode===229)return;if(inp.value.trim())finish(inp.value.trim());}});
+    app.appendChild(inp);app.appendChild(okBtn);app.appendChild(skip);
+    app.appendChild(fbArea);app.appendChild(after);
+    setTimeout(function(){try{inp.focus();}catch(x){}},50);
   }
   next();
 }
@@ -2027,7 +2090,7 @@ function weakGame(words){
 /* ========== ホーム ========== */
 var MODES=[
   {k:'quiz',sec:true,e:'📘',ja:'ふつうの クイズ',en:'Normal Quiz',dj:'がつ・にち・ようびを かいて こたえる',de:'Type the month, date and day',fn:function(){window.OldQuiz.open(S.lang);}},
-  {k:'weak',e:'💪',ja:'にがてゲーム',en:'Tricky Words',dj:'じぶんが まちがえた ことばだけ あつめて れんしゅう',de:'Practice only the words you missed',fn:modeWeak},
+  {k:'weak',e:'💪',ja:'にがてゲーム',en:'Tricky Words',dj:'まちがえた ことばだけ。えらんで → かいて こたえる',de:'Only your missed words. Choose, then type',fn:modeWeak},
   {k:'explore',e:'🗓️',ja:'カレンダーたんけん',en:'Calendar Explorer',dj:'カレンダーの ただしい ひを タップ！',de:'Tap the right date on the calendar',fn:modeExplore},
   {k:'train',e:'🚂',ja:'タイムトラベルでんしゃ',en:'Time Travel Train',dj:'でんしゃで おととい・あした・らいねんへ',de:'Ride to yesterday, tomorrow, next year…',fn:modeTrain},
   {k:'memory',e:'🃏',ja:'ペアさがし',en:'Pair Match',dj:'にほんごと えいごの カードを あわせよう',de:'Match Japanese and English cards',fn:modeMemory},
